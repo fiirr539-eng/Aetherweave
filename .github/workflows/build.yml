@@ -1,0 +1,183 @@
+name: Build AetherWeave Expansion JAR (MC 26.3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up Gradle 9.8.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.8.2
+
+      - name: Prepare workspace, extract source ZIP & strip old expansion classes
+        shell: bash
+        run: |
+          python3 - << 'EOF'
+          import glob, os, shutil, zipfile
+          from pathlib import Path
+
+          # 1. Cari file base JAR & source ZIP di root repo
+          jars = sorted(glob.glob("aetherweave*.jar"))
+          zips = sorted(glob.glob("*source*.zip"))
+          if not jars:
+              raise SystemExit("ERROR: File base aetherweave-6.5.0.jar tidak ditemukan di root repo!")
+          if not zips:
+              raise SystemExit("ERROR: File ZIP source code (*source*.zip) tidak ditemukan di root repo!")
+
+          base_jar = Path(jars[0])
+          src_zip = Path(zips[0])
+          print(f"Base JAR : {base_jar}")
+          print(f"Source   : {src_zip}")
+
+          work = Path("_build_work")
+          if work.exists():
+              shutil.rmtree(work)
+          (work / "src/main/java").mkdir(parents=True)
+          (work / "src/main/resources").mkdir(parents=True)
+          (work / "libs").mkdir(parents=True)
+          (work / "extracted").mkdir(parents=True)
+
+          # 2. Ekstrak source ZIP
+          with zipfile.ZipFile(src_zip, "r") as zf:
+              zf.extractall(work / "extracted")
+
+          ext = work / "extracted"
+          src_dir = next((p for p in [ext / "src", *ext.rglob("src")] if p.is_dir()), None)
+          res_dir = next((p for p in [ext / "resources", *ext.rglob("resources")] if p.is_dir()), None)
+          if src_dir is None:
+              raise SystemExit("ERROR: Folder 'src/' tidak ditemukan di dalam ZIP!")
+
+          shutil.copytree(src_dir, work / "src/main/java", dirs_exist_ok=True)
+          if res_dir is not None:
+              shutil.copytree(res_dir, work / "src/main/resources", dirs_exist_ok=True)
+
+          # 3. Kumpulkan prefix class dari semua .java agar tidak bentrok saat compile
+          java_prefixes = set()
+          for jf in (work / "src/main/java").rglob("*.java"):
+              rel = jf.relative_to(work / "src/main/java").as_posix()[:-5]
+              java_prefixes.add(rel)
+
+          # 4. Buat libs/aetherweave-base-only.jar (tanpa class expansion lama) + ekstrak accesswidener
+          base_only_jar = work / "libs/aetherweave-base-only.jar"
+          with zipfile.ZipFile(base_jar, "r") as zin, zipfile.ZipFile(base_only_jar, "w", zipfile.ZIP_DEFLATED) as zout:
+              for item in zin.infolist():
+                  name = item.filename
+                  if name == "aetherweave.accesswidener":
+                      (work / "src/main/resources/aetherweave.accesswidener").write_bytes(zin.read(name))
+                  if name.endswith(".class"):
+                      no_ext = name[:-6]
+                      top = no_ext.split("$", 1)[0]
+                      if top in java_prefixes:
+                          continue
+                  zout.writestr(item, zin.read(name))
+
+          print(f"Prepared {len(java_prefixes)} Java source files for compilation.")
+          EOF
+
+      - name: Generate Gradle build files (MC 26.3 + Fabric Loom 1.19.4)
+        shell: bash
+        run: |
+          cat << 'EOF' > _build_work/settings.gradle
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'aetherweave-expansion'
+          EOF
+
+          cat << 'EOF' > _build_work/build.gradle
+          plugins {
+              id 'net.fabricmc.fabric-loom' version '1.19.4'
+          }
+
+          group = 'id.aetherweave'
+          version = '6.5.0-rework'
+
+          java {
+              toolchain {
+                  languageVersion = JavaLanguageVersion.of(25)
+              }
+          }
+
+          loom {
+              if (file("src/main/resources/aetherweave.accesswidener").exists()) {
+                  accessWidenerPath = file("src/main/resources/aetherweave.accesswidener")
+              }
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:26.3"
+              implementation "net.fabricmc:fabric-loader:0.20.1"
+              implementation "net.fabricmc.fabric-api:fabric-api:0.167.0+26.3"
+              compileOnly files("libs/aetherweave-base-only.jar")
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 25
+              options.encoding = 'UTF-8'
+          }
+          EOF
+
+      - name: Compile expansion classes
+        working-directory: _build_work
+        run: gradle compileJava --no-daemon --stacktrace
+
+      - name: Merge compiled classes into final playable JAR
+        shell: bash
+        run: |
+          mkdir -p dist
+          python3 - << 'EOF'
+          import zipfile
+          from pathlib import Path
+
+          work = Path("_build_work")
+          base_only = work / "libs/aetherweave-base-only.jar"
+          classes_dir = work / "build/classes/java/main"
+          res_dir = work / "src/main/resources"
+          out_jar = Path("dist/aetherweave-6.5.0-rework.jar")
+
+          # Kumpulkan file baru (compiled .class + updated resources)
+          overrides = {}
+          for cf in classes_dir.rglob("*.class"):
+              overrides[cf.relative_to(classes_dir).as_posix()] = cf.read_bytes()
+          for rf in res_dir.rglob("*"):
+              if rf.is_file():
+                  overrides[rf.relative_to(res_dir).as_posix()] = rf.read_bytes()
+
+          with zipfile.ZipFile(base_only, "r") as zin, zipfile.ZipFile(out_jar, "w", zipfile.ZIP_DEFLATED) as zout:
+              for item in zin.infolist():
+                  if item.filename in overrides:
+                      continue
+                  zout.writestr(item, zin.read(item.filename))
+              for name, data in sorted(overrides.items()):
+                  zout.writestr(name, data)
+
+          print(f"Built final JAR: {out_jar} ({out_jar.stat().st_size} bytes)")
+          EOF
+
+      - name: Upload built JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aetherweave-6.5.0-rework-jar
+          path: dist/aetherweave-6.5.0-rework.jar
